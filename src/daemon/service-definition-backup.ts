@@ -14,12 +14,9 @@ import {
 } from "./launchd-service-files.js";
 import { stopLaunchAgent } from "./launchd-stop.js";
 import { assertNoSystemLaunchDaemonOwnership } from "./launchd-system.js";
-import {
-  readScheduledTaskDefinition,
-  restoreScheduledTaskDefinition,
-  setScheduledTaskXmlEnabled,
-} from "./schtasks-control.js";
+import { readScheduledTaskDefinition, restoreScheduledTaskDefinition } from "./schtasks-control.js";
 import { resolveTaskLauncherScriptPath, resolveTaskScriptPath } from "./schtasks-layout.js";
+import { setScheduledTaskXmlEnabled } from "./schtasks-xml-enabled.js";
 import { auditScheduledTaskDefinition } from "./service-audit-schtasks.js";
 import type { ServiceDefinitionDrift } from "./service-audit-types.js";
 import { omitNativeScheduledTaskEnabled } from "./service-policy-xml.js";
@@ -55,17 +52,17 @@ type Context = {
 const backupPath = (file: string, id: string) => `${file}.reconcile-${id}.bak`;
 const taskBytes = (xml: string) =>
   Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(xml, "utf16le")]);
+// Receipts cross updater/candidate versions; keep this producer format stable.
 const taskPolicy = (xml: string) => sha256Hex(setScheduledTaskXmlEnabled(xml, false));
-
+// Exports omit Enabled=true and place the updater's own disable in schema order. Accept only that
+// one plain, direct Settings.Enabled field so a nested or attributed edit still reads as changed.
 function matchesTaskPolicy(xml: string, expected: string): boolean {
   if (taskPolicy(xml) === expected) {
     return true;
   }
-  // Keep persisted receipt hashes compatible with Task Scheduler's native Enabled rewrite.
   const omitted = omitNativeScheduledTaskEnabled(xml);
   return omitted !== null && taskPolicy(omitted) === expected;
 }
-
 const receiptPath = (receipt: GatewayServiceDefinitionBackupReceipt) =>
   `${receipt.files[0]!.sourcePath}.reconcile-${receipt.id}.receipt.bak`;
 
@@ -214,10 +211,11 @@ function mutationHooks(
       guard.after = current;
     }
     if (receipt.task) {
-      const current = await readScheduledTaskDefinition(params.env);
-      const matchesReceiptPolicy = matchesTaskPolicy(current, receipt.task.afterPolicySha256);
+      const previous = matchesTaskPolicy(
+        await readScheduledTaskDefinition(params.env),
+        receipt.task.afterPolicySha256,
+      );
       if (settlePrepared && receipt.task.preparedXml) {
-        const previous = matchesReceiptPolicy;
         receipt.task.recoveredPolicy = previous ? "previous" : "prepared";
         if (previous) {
           delete receipt.task.preparedXml;
@@ -227,7 +225,7 @@ function mutationHooks(
         }
         return beforeWrite(false);
       }
-      if (!matchesReceiptPolicy) {
+      if (!previous) {
         throw new Error("SERVICE_DEFINITION_UNKNOWN: Scheduled Task changed.");
       }
     }
